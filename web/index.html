@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AirGap-SF</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="top">
+  <div class="wrap bar">
+    <div class="brand"><span class="dot"></span> AirGap-SF</div>
+    <div class="muted small">Offline · read-only · nothing leaves this computer</div>
+  </div>
+</header>
+
+<main class="wrap">
+  <section id="setup" class="card">
+    <h1>Audit a Salesforce project</h1>
+    <p class="muted">Checks your code against Salesforce's own published guidance.</p>
+
+    <label for="path">Project folder on this computer</label>
+    <input id="path" placeholder="C:\work\my-sf-repo   or   /home/me/my-sf-repo" autocomplete="off">
+
+    <label for="mode">Mode</label>
+    <select id="mode">
+      <option value="none">No AI — rules only (fastest)</option>
+      <option value="ollama">My own AI — Ollama</option>
+      <option value="openai">My own AI — OpenAI-compatible server</option>
+    </select>
+
+    <div id="aiBox" hidden>
+      <label for="model">Model name</label>
+      <input id="model" value="qwen2.5-coder:3b" autocomplete="off">
+      <label for="baseUrl">Endpoint <span class="muted small">(optional, default is local)</span></label>
+      <input id="baseUrl" placeholder="http://localhost:11434" autocomplete="off">
+      <label for="scope">What should the AI review?</label>
+      <select id="scope">
+        <option value="flagged">Only files the rules flagged (faster)</option>
+        <option value="all">Every file (slower, more thorough)</option>
+      </select>
+      <label class="check"><input type="checkbox" id="remote"> Allow a non-local endpoint <span class="muted small">(my code will leave this computer)</span></label>
+      <button type="button" id="test" class="ghost">Test AI connection</button>
+      <div id="testOut" class="muted small" role="status"></div>
+    </div>
+
+    <div id="error" class="error" role="alert" hidden></div>
+    <button type="button" id="run" class="primary">Run audit</button>
+  </section>
+
+  <section id="progress" class="card" hidden>
+    <h2 id="stage">Working…</h2>
+    <div class="track"><div id="fill" class="fill"></div></div>
+    <div class="row">
+      <span id="current" class="muted small mono"></span>
+      <span id="elapsed" class="muted small"></span>
+    </div>
+    <button type="button" id="stop" class="ghost">Stop</button>
+  </section>
+
+  <section id="results" hidden>
+    <div class="card">
+      <div class="row">
+        <h2 id="title">Results</h2>
+        <div class="actions">
+          <a id="dlHtml" class="btn" download>HTML</a>
+          <a id="dlMd" class="btn" download>Markdown</a>
+          <a id="dlJson" class="btn" download>JSON</a>
+          <button type="button" id="again" class="ghost">New audit</button>
+        </div>
+      </div>
+      <div id="meta" class="muted small"></div>
+      <div id="stats" class="stats"></div>
+      <div id="notes"></div>
+      <div class="filters">
+        <button type="button" class="chip on" data-sev="all">All</button>
+        <button type="button" class="chip" data-sev="high">High</button>
+        <button type="button" class="chip" data-sev="medium">Medium</button>
+        <button type="button" class="chip" data-sev="low">Low</button>
+        <input id="search" type="search" placeholder="Filter by file or text" aria-label="Filter findings">
+      </div>
+    </div>
+    <div id="list"></div>
+  </section>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>

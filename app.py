@@ -1,88 +1,206 @@
 #!/usr/bin/env python3
-"""AirGap-SF local web app.  Run:  python app.py   then open http://127.0.0.1:8765
+"""AirGap-SF local app.  Run:  python app.py
 
-Binds to 127.0.0.1 only. Pick a folder, choose "No AI" or your own model, press Audit.
+Serves the HTML/CSS/JS page in web/ and a small JSON API that runs the Python auditor in a
+background thread. Listens on 127.0.0.1 only. The browser opens automatically.
 """
 
-import html
+import json
+import secrets
 import sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import threading
+import time
+import webbrowser
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlparse
 
 from airgap import report
-from airgap.ai import AIConfig, AIError
-from airgap.engine import audit
+from airgap.ai import AIConfig, AIError, check_connection
+from airgap.engine import Cancelled, audit
 
 HOST, PORT = "127.0.0.1", 8765
+ROOT = Path(__file__).resolve().parent
+WEB = ROOT / "web"
+STATIC = {"/": ("index.html", "text/html"), "/index.html": ("index.html", "text/html"),
+          "/style.css": ("style.css", "text/css"), "/app.js": ("app.js", "text/javascript")}
+CSP = "default-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'"
+MAX_JOBS = 20
 
-FORM = """<!doctype html><html lang=en><head><meta charset=utf-8>
-<meta name=viewport content="width=device-width,initial-scale=1"><title>AirGap-SF</title>
-<style>
-:root{--bg:#fff;--fg:#1c2330;--mut:#5b6678;--card:#f5f7fa;--bd:#dde3ec;--ac:#1b6ef3}
-@media(prefers-color-scheme:dark){:root{--bg:#12161d;--fg:#e6eaf0;--mut:#9aa6b8;--card:#1b212b;--bd:#2c3442;--ac:#6ea8fe}}
-body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif}
-main{max-width:640px;margin:0 auto;padding:28px 16px}
-label{display:block;margin:14px 0 4px;font-weight:600}input,select{width:100%;box-sizing:border-box;padding:9px;border:1px solid var(--bd);border-radius:6px;background:var(--card);color:var(--fg);font:inherit}
-button{margin-top:18px;padding:10px 18px;border:0;border-radius:6px;background:var(--ac);color:#fff;font:inherit;font-weight:600;cursor:pointer}
-.n{color:var(--mut);font-size:13px}.err{background:var(--card);border:1px solid var(--bd);padding:10px;border-radius:6px;color:#c62828}
-</style></head><body><main>
-<h1>AirGap-SF</h1><p class=n>Offline, read-only audit of Salesforce code against Salesforce's own guidance. Nothing leaves this computer.</p>
-{error}
-<form method=post action=/audit>
-<label>Project folder on this computer</label><input name=path required placeholder="C:\\work\\my-sf-repo  or  /home/me/my-sf-repo">
-<label>Mode</label><select name=mode><option value=none>No AI (rules only)</option><option value=ollama>My own AI - Ollama</option><option value=openai>My own AI - OpenAI-compatible server</option></select>
-<label>Model name (AI mode)</label><input name=model value="qwen2.5-coder:3b">
-<label>Endpoint (optional, default is local)</label><input name=base_url placeholder="http://localhost:11434">
-<label class=n><input type=checkbox name=allow_remote style="width:auto"> Allow a non-local endpoint (my code will leave this computer)</label>
-<button>Run audit</button></form></main></body></html>"""
+JOBS = {}
+LOCK = threading.Lock()
+
+
+class Job:
+    def __init__(self):
+        self.state, self.stage, self.done, self.total, self.current = "running", "scan", 0, 0, ""
+        self.error, self.result, self.started = "", None, time.time()
+        self.finished = None
+        self.cancel = threading.Event()
+        self.files = {}  # format -> report text
+
+    def status(self):
+        end = self.finished or time.time()
+        return {"state": self.state, "stage": self.stage, "done": self.done, "total": self.total,
+                "current": self.current, "elapsed": end - self.started, "error": self.error}
+
+
+def build_cfg(p):
+    if p.get("mode") not in ("ollama", "openai"):
+        return None
+    return AIConfig(provider=p["mode"], model=str(p.get("model", "")).strip(),
+                    base_url=str(p.get("base_url", "")).strip(), allow_remote=bool(p.get("allow_remote")))
+
+
+def run_job(job, p):
+    def progress(stage, done, total, name):
+        if job.cancel.is_set():
+            raise Cancelled()
+        job.stage, job.done, job.total, job.current = stage, done, total, name
+
+    try:
+        result = audit(p["path"], ai_cfg=build_cfg(p), progress=progress,
+                       ai_scope="flagged" if p.get("scope") == "flagged" else "all")
+        job.result = result
+        job.files = {"html": report.to_html(result), "md": report.to_markdown(result), "json": report.to_json(result)}
+        out = ROOT / "reports"
+        out.mkdir(exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        for fmt, text in job.files.items():
+            (out / f"airgap-report-{stamp}.{fmt}").write_text(text, encoding="utf-8")
+        job.state = "done"
+    except Cancelled:
+        job.state = "cancelled"
+    except (AIError, FileNotFoundError) as exc:
+        job.state, job.error = "error", str(exc)
+    except Exception as exc:  # noqa: BLE001 - report instead of dying silently
+        job.state, job.error = "error", f"Unexpected error: {exc}"
+    job.finished = time.time()
 
 
 class Handler(BaseHTTPRequestHandler):
-    def _ok_origin(self):
-        host_ok = self.headers.get("Host", "") in (f"{HOST}:{PORT}", f"localhost:{PORT}")
-        origin = self.headers.get("Origin")
-        return host_ok and (origin is None or origin in (f"http://{HOST}:{PORT}", f"http://localhost:{PORT}"))
+    server_version = "AirGapSF"
 
-    def _send(self, body, code=200):
-        data = body.encode("utf-8")
+    def log_message(self, *args):  # keep the console quiet
+        pass
+
+    # ---- safety: only our own page on 127.0.0.1 may talk to us
+    def _allowed(self):
+        hosts = {f"{HOST}:{PORT}", f"localhost:{PORT}"}
+        origin = self.headers.get("Origin")
+        return self.headers.get("Host", "") in hosts and (origin is None or origin in {f"http://{h}" for h in hosts})
+
+    def _send(self, code, body, ctype="application/json", extra=None):
+        data = body if isinstance(body, bytes) else body.encode("utf-8")
         self.send_response(code)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", ctype + "; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Security-Policy", CSP)
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
 
+    def _json(self, code, obj):
+        self._send(code, json.dumps(obj))
+
+    def _job(self, job_id):
+        with LOCK:
+            return JOBS.get(job_id or "")
+
+    def _body(self):
+        if "application/json" not in self.headers.get("Content-Type", ""):
+            return None
+        n = min(int(self.headers.get("Content-Length", 0) or 0), 20_000)
+        try:
+            data = json.loads(self.rfile.read(n) or b"{}")
+        except json.JSONDecodeError:
+            return None
+        return data if isinstance(data, dict) else None
+
     def do_GET(self):
-        if not self._ok_origin():
-            return self._send("Forbidden", 403)
-        self._send(FORM.replace("{error}", ""))
+        if not self._allowed():
+            return self._json(403, {"error": "Forbidden"})
+        url = urlparse(self.path)
+        if url.path in STATIC:
+            name, ctype = STATIC[url.path]
+            return self._send(200, (WEB / name).read_bytes(), ctype)
+        q = {k: v[0] for k, v in parse_qs(url.query).items()}
+        job = self._job(q.get("id"))
+        if url.path.startswith("/api/") and job is None:
+            return self._json(404, {"error": "Unknown audit id."})
+        if url.path == "/api/status":
+            return self._json(200, job.status())
+        if url.path == "/api/result" and job.result is not None:
+            return self._send(200, job.files["json"])
+        if url.path == "/api/download" and job.files and q.get("format") in job.files:
+            fmt = q["format"]
+            ctype = {"html": "text/html", "md": "text/markdown", "json": "application/json"}[fmt]
+            return self._send(200, job.files[fmt], ctype,
+                              {"Content-Disposition": f'attachment; filename="airgap-report.{fmt}"'})
+        self._json(404, {"error": "Not found"})
 
     def do_POST(self):
-        if not self._ok_origin() or self.path != "/audit":
-            return self._send("Forbidden", 403)
-        length = min(int(self.headers.get("Content-Length", 0) or 0), 10_000)
-        form = {k: v[0] for k, v in parse_qs(self.rfile.read(length).decode("utf-8", "replace")).items()}
-        path = form.get("path", "").strip().strip('"')
-        try:
-            if not Path(path).is_dir():
-                raise FileNotFoundError(f"Folder not found: {path}")
-            cfg = None
-            if form.get("mode") in ("ollama", "openai"):
-                cfg = AIConfig(provider=form["mode"], model=form.get("model", "").strip(),
-                               base_url=form.get("base_url", "").strip(), allow_remote=bool(form.get("allow_remote")))
-            result = audit(path, ai_cfg=cfg)
-            out = Path(__file__).parent / "reports"
-            out.mkdir(exist_ok=True)
-            (out / "latest.html").write_text(report.to_html(result), encoding="utf-8")
-            self._send(report.to_html(result))
-        except (AIError, FileNotFoundError) as exc:
-            self._send(FORM.replace("{error}", f"<p class=err>{html.escape(str(exc))}</p>"), 400)
+        if not self._allowed():
+            return self._json(403, {"error": "Forbidden"})
+        body = self._body()
+        if body is None:
+            return self._json(400, {"error": "Bad request."})
+        path = urlparse(self.path).path
+        if path == "/api/audit":
+            folder = Path(str(body.get("path", "")).strip().strip('"')).expanduser()
+            if not folder.is_dir():
+                return self._json(400, {"error": f"Folder not found: {folder}"})
+            body["path"] = str(folder)
+            try:
+                cfg = build_cfg(body)
+                if cfg:
+                    from airgap.ai import validate_config
+                    validate_config(cfg)
+            except AIError as exc:
+                return self._json(400, {"error": str(exc)})
+            job, job_id = Job(), secrets.token_hex(8)
+            with LOCK:
+                JOBS[job_id] = job
+                for old in list(JOBS)[:-MAX_JOBS]:
+                    del JOBS[old]
+            threading.Thread(target=run_job, args=(job, body), daemon=True).start()
+            return self._json(200, {"id": job_id})
+        if path == "/api/cancel":
+            job = self._job(body.get("id"))
+            if job:
+                job.cancel.set()
+            return self._json(200, {"ok": True})
+        if path == "/api/check-ai":
+            cfg = build_cfg(body)
+            if not cfg:
+                return self._json(200, {"message": "Pick an AI mode first."})
+            try:
+                return self._json(200, {"message": check_connection(cfg)})
+            except AIError as exc:
+                return self._json(200, {"message": f"Refused: {exc}"})
+        self._json(404, {"error": "Not found"})
+
+
+def main():
+    try:
+        server = ThreadingHTTPServer((HOST, PORT), Handler)
+    except OSError:
+        print(f"Port {PORT} is already in use. Close the other AirGap-SF window and try again.")
+        return 1
+    server.daemon_threads = True
+    url = f"http://{HOST}:{PORT}/"
+    print(f"AirGap-SF is running at {url}  (press Ctrl+C to stop)")
+    threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
 
 
 if __name__ == "__main__":
-    print(f"AirGap-SF running at http://{HOST}:{PORT}  (Ctrl+C to stop)")
-    try:
-        HTTPServer((HOST, PORT), Handler).serve_forever()
-    except KeyboardInterrupt:
-        sys.exit(0)
+    sys.exit(main())

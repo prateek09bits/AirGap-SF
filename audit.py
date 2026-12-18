@@ -25,6 +25,8 @@ def main(argv=None):
     p.add_argument("--base-url", default="", help="model endpoint (default: localhost)")
     p.add_argument("--api-key-env", default="", help="NAME of an environment variable holding an API key")
     p.add_argument("--allow-remote", action="store_true", help="allow a non-local endpoint (your code leaves this machine)")
+    p.add_argument("--ai-scope", choices=["all", "flagged"], default="all",
+                   help="AI reviews all files, or only files the rules flagged (faster)")
     p.add_argument("--num-ctx", type=int, default=16384, help="context size to request from Ollama")
     p.add_argument("--skills", help="extra folder of Salesforce-format skills (SKILL.md) to add")
     p.add_argument("--out", default="reports", help="folder for reports (default: reports)")
@@ -49,7 +51,11 @@ def main(argv=None):
         p.error("--path is required")
 
     try:
-        result = audit(a.path, extra_skills=a.skills, ai_cfg=cfg, progress=lambda m: print(m, file=sys.stderr))
+        def progress(stage, done, total, name):
+            if stage == "ai":
+                print(f"AI reviewing {name} ({done + 1}/{total})", file=sys.stderr)
+
+        result = audit(a.path, extra_skills=a.skills, ai_cfg=cfg, progress=progress, ai_scope=a.ai_scope)
     except Exception as exc:  # noqa: BLE001 - show a clean message for expected failures
         from airgap.ai import AIError
         if isinstance(exc, (AIError, FileNotFoundError)):

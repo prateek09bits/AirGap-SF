@@ -106,6 +106,21 @@ class AITests(unittest.TestCase):
             result = audit(SAMPLE, ai_cfg=ai.AIConfig())
         self.assertFalse([f for f in result.findings if f.source == "ai" and f.file.endswith("BadAccountService.cls") and abs(f.line - 9) <= 1])
 
+    def test_flagged_scope_reviews_fewer_files(self):
+        with mock.patch.object(ai, "chat", return_value='{"findings":[]}'):
+            everything = audit(SAMPLE, ai_cfg=ai.AIConfig(), ai_scope="all")
+            flagged = audit(SAMPLE, ai_cfg=ai.AIConfig(), ai_scope="flagged")
+        self.assertLessEqual(flagged.ai_files_reviewed, everything.ai_files_reviewed)
+        self.assertEqual(flagged.ai_files_reviewed, 5)   # the clean class is skipped
+
+    def test_cancel_stops_audit(self):
+        from airgap.engine import Cancelled
+
+        def stop(*args):
+            raise Cancelled()
+        with self.assertRaises(Cancelled):
+            audit(SAMPLE, progress=stop)
+
     def test_garbage_model_output_is_safe(self):
         with mock.patch.object(ai, "chat", return_value="sorry I cannot do that"):
             result = audit(SAMPLE, ai_cfg=ai.AIConfig())

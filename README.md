@@ -20,8 +20,12 @@ An offline AI auditor for Salesforce code. No cloud LLMs, no servers, no databas
 ```
 git clone https://github.com/prateek09bits/AirGap-SF
 cd AirGap-SF
-python app.py            # opens a local page at http://127.0.0.1:8765
+python app.py            # starts the app and opens http://127.0.0.1:8765 in your browser
 ```
+The page is plain HTML/CSS/JS (`web/`). It talks to a small Python server (`app.py`) that runs the
+audit in the background, so you see live progress and can press **Stop**. If your browser does not open
+by itself, go to `http://127.0.0.1:8765` (use `127.0.0.1`, not `localhost`: on Windows `localhost`
+can stall for several seconds while it tries IPv6 first).
 or from the command line:
 
 ```
@@ -34,6 +38,7 @@ Reports (HTML, Markdown, JSON) are written to `reports/`.
 ```
 python audit.py --check-ai ollama --model qwen2.5-coder:3b          # test the connection
 python audit.py --path ... --ai ollama --model qwen2.5-coder:3b
+python audit.py --path ... --ai ollama --ai-scope flagged           # faster: AI reviews only files the rules flagged
 python audit.py --path ... --ai openai --base-url http://localhost:1234/v1 --model my-model
 ```
 
